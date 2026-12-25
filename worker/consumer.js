@@ -28,13 +28,23 @@ const pool = require('../database/db');
 
 let shuttingDown = false;
 
+const SHUTDOWN_TIMEOUT_MS = 30000;
+let shutdownTimer = null;
+
 function handleShutdown(signal) {
     if (shuttingDown) return;
 
     console.log(`\n${signal} received. Starting graceful shutdown...`);
     shuttingDown = true;
-}
 
+    shutdownTimer = setTimeout(() => {
+        console.error(
+            'Graceful shutdown timeout exceeded. Forcing worker termination.'
+        );
+
+        process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+}
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
@@ -281,22 +291,26 @@ async function startConsumer() {
     } catch (error) {
         console.error('Fatal consumer error:', error);
     } finally {
-        console.log('Closing worker connections...');
+    console.log('Closing worker connections...');
 
-        try {
-            await redis.quit();
-        } catch (error) {
-            console.error('Redis shutdown error:', error.message);
-        }
-
-        try {
-            await pool.end();
-        } catch (error) {
-            console.error('PostgreSQL shutdown error:', error.message);
-        }
-
-        console.log('Worker shutdown complete.');
+    try {
+        await redis.quit();
+    } catch (error) {
+        console.error('Redis shutdown error:', error.message);
     }
+
+    try {
+        await pool.end();
+    } catch (error) {
+        console.error('PostgreSQL shutdown error:', error.message);
+    }
+
+    if (shutdownTimer) {
+        clearTimeout(shutdownTimer);
+    }
+
+    console.log('Worker shutdown complete.');
+}
 }
 
 
