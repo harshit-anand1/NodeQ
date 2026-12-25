@@ -59,3 +59,10 @@ CREATE TABLE outbox (
 CREATE INDEX idx_outbox_unpublished
 ON outbox(id)
 WHERE published_at IS NULL;
+
+
+ALTER TABLE jobs
+ADD COLUMN IF NOT EXISTS worker_id TEXT;
+
+ALTER TABLE jobs
+ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;

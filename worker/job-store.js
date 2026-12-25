@@ -3,8 +3,9 @@ const pool = require('../database/db');
 
 const LEASE_SECONDS = 60;
 
-async function claimJob(jobId, workerId) {
-    const client = await pool.connect();
+// Claim a job using PostgreSQL row-level locking.
+async function claimJob(jobId, workerId, dbPool = pool) {
+    const client = await dbPool.connect();
 
     try {
         await client.query('BEGIN');
@@ -41,24 +42,24 @@ async function claimJob(jobId, workerId) {
         }
 
         // Previous worker's lease expired. Finalize its attempt.
-if (job.status === 'running') {
-    const abandonedAttempt = await client.query(
-        `UPDATE job_attempts
-         SET status = 'abandoned',
-             finished_at = NOW(),
-             error = 'Worker lease expired before completion'
-         WHERE job_id = $1
-           AND attempt_number = $2
-           AND status = 'running'`,
-        [jobId, job.attempts]
-    );
+        if (job.status === 'running') {
+            const abandonedAttempt = await client.query(
+                `UPDATE job_attempts
+                 SET status = 'abandoned',
+                     finished_at = NOW(),
+                     error = 'Worker lease expired before completion'
+                 WHERE job_id = $1
+                   AND attempt_number = $2
+                   AND status = 'running'`,
+                [jobId, job.attempts]
+            );
 
-    if (abandonedAttempt.rowCount !== 1) {
-        throw new Error(
-            'Could not finalize expired worker attempt'
-        );
-    }
-}
+            if (abandonedAttempt.rowCount !== 1) {
+                throw new Error(
+                    'Could not finalize expired worker attempt'
+                );
+            }
+        }
 
         // Respect retry scheduling.
         if (new Date(job.available_at) > new Date()) {
@@ -66,6 +67,7 @@ if (job.status === 'running') {
             return { acquired: false, reason: 'not_ready' };
         }
 
+        // Enforce maximum attempts.
         if (job.attempts >= job.max_attempts) {
             await client.query(
                 `UPDATE jobs
@@ -81,6 +83,7 @@ if (job.status === 'running') {
             return { acquired: false, reason: 'max_attempts' };
         }
 
+        // Acquire the job and establish a lease.
         const updated = await client.query(
             `UPDATE jobs
              SET status = 'running',
@@ -95,6 +98,7 @@ if (job.status === 'running') {
 
         const claimedJob = updated.rows[0];
 
+        // Record the execution attempt.
         await client.query(
             `INSERT INTO job_attempts
                 (job_id, attempt_number, worker_id, status)
@@ -119,8 +123,9 @@ if (job.status === 'running') {
 }
 
 
-async function completeJob(jobId, workerId) {
-    const client = await pool.connect();
+// Mark a job as completed.
+async function completeJob(jobId, workerId, dbPool = pool) {
+    const client = await dbPool.connect();
 
     try {
         await client.query('BEGIN');
@@ -144,7 +149,7 @@ async function completeJob(jobId, workerId) {
             throw new Error('Job ownership lost or lease expired');
         }
 
-        await client.query(
+        const attemptResult = await client.query(
             `UPDATE job_attempts
              SET status = 'completed',
                  finished_at = NOW()
@@ -154,6 +159,10 @@ async function completeJob(jobId, workerId) {
                AND status = 'running'`,
             [jobId, result.rows[0].attempts, workerId]
         );
+
+        if (attemptResult.rowCount !== 1) {
+            throw new Error('Current job attempt not found or already finalized');
+        }
 
         await client.query('COMMIT');
         return true;
@@ -167,8 +176,10 @@ async function completeJob(jobId, workerId) {
     }
 }
 
-async function failJob(jobId, workerId, error) {
-    const client = await pool.connect();
+
+// Record job failure and schedule retry or dead-letter transition.
+async function failJob(jobId, workerId, error, dbPool = pool) {
+    const client = await dbPool.connect();
 
     try {
         await client.query('BEGIN');
@@ -189,24 +200,27 @@ async function failJob(jobId, workerId, error) {
         }
 
         const { attempts, max_attempts } = result.rows[0];
-        const errorMessage = String(error.message || error);
+        const errorMessage = String(error?.message ?? error);
 
         const attemptResult = await client.query(
-    `UPDATE job_attempts
-     SET status = 'failed',
-         finished_at = NOW(),
-         error = $1
-     WHERE job_id = $2
-       AND attempt_number = $3
-       AND worker_id = $4
-       AND status = 'running'`,
-    [errorMessage, jobId, attempts, workerId]
+            `UPDATE job_attempts
+             SET status = 'failed',
+                 finished_at = NOW(),
+                 error = $1
+             WHERE job_id = $2
+               AND attempt_number = $3
+               AND worker_id = $4
+               AND status = 'running'`,
+            [errorMessage, jobId, attempts, workerId]
         );
 
         if (attemptResult.rowCount !== 1) {
-            throw new Error('Current job attempt not found or already finalized');
+            throw new Error(
+                'Current job attempt not found or already finalized'
+            );
         }
 
+        // Maximum attempts reached: move to dead letter.
         if (attempts >= max_attempts) {
             await client.query(
                 `UPDATE jobs
@@ -238,28 +252,28 @@ async function failJob(jobId, workerId, error) {
             [errorMessage, delaySeconds, jobId]
         );
 
-        // Persist the retry dispatch event atomically.
-       await client.query(
-    `INSERT INTO outbox (
-        job_id,
-        event_type,
-        payload,
-        available_at
-    )
-    SELECT
-        id,
-        'job.retry',
-        jsonb_build_object(
-            'jobId', id,
-            'type', type,
-            'payload', payload,
-            'priority', priority
-        ),
-        available_at
-    FROM jobs
-    WHERE id = $1`,
-    [jobId]
-);
+        // Persist retry dispatch event atomically.
+        await client.query(
+            `INSERT INTO outbox (
+                job_id,
+                event_type,
+                payload,
+                available_at
+            )
+            SELECT
+                id,
+                'job.retry',
+                jsonb_build_object(
+                    'jobId', id,
+                    'type', type,
+                    'payload', payload,
+                    'priority', priority
+                ),
+                available_at
+            FROM jobs
+            WHERE id = $1`,
+            [jobId]
+        );
 
         await client.query('COMMIT');
 
@@ -278,8 +292,9 @@ async function failJob(jobId, workerId, error) {
 }
 
 
-async function renewLease(jobId, workerId) {
-    const result = await pool.query(
+// Renew an active worker's lease.
+async function renewLease(jobId, workerId, dbPool = pool) {
+    const result = await dbPool.query(
         `UPDATE jobs
          SET locked_until = NOW() + ($3 * INTERVAL '1 second'),
              updated_at = NOW()
@@ -294,12 +309,10 @@ async function renewLease(jobId, workerId) {
     return result.rowCount === 1;
 }
 
+
 module.exports = {
     claimJob,
     completeJob,
     failJob,
     renewLease
 };
-
-
-//module.exports = { claimJob };
