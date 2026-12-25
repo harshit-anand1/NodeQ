@@ -135,5 +135,76 @@ describe('Job retry and dead-letter handling', () => {
         );
 
         expect(outbox.rows).toHaveLength(2);
-    });
+    }
+    );
+
+test('should roll back retry state when outbox insertion fails', async () => {
+    // First, claim the job so it is in the running state.
+    const claimResult = await claimJob(jobId, 'worker-1', testPool);
+
+    expect(claimResult.acquired).toBe(true);
+
+    // Create a trigger that deliberately fails outbox insertion.
+    await testPool.query(`
+        CREATE OR REPLACE FUNCTION test_fail_retry_outbox()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            RAISE EXCEPTION 'Simulated retry outbox failure';
+        END;
+        $$ LANGUAGE plpgsql;
+    `);
+
+    await testPool.query(`
+        CREATE TRIGGER test_retry_outbox_failure
+        BEFORE INSERT ON outbox
+        FOR EACH ROW
+        EXECUTE FUNCTION test_fail_retry_outbox();
+    `);
+
+    try {
+        // Failing the job should fail because the outbox insert fails.
+        await expect(
+            failJob(jobId, 'worker-1', 'Simulated job failure', testPool)
+        ).rejects.toThrow('Simulated retry outbox failure');
+    } finally {
+        // Always remove the test trigger.
+        await testPool.query(
+            'DROP TRIGGER IF EXISTS test_retry_outbox_failure ON outbox'
+        );
+
+        await testPool.query(
+            'DROP FUNCTION IF EXISTS test_fail_retry_outbox()'
+        );
+    }
+
+    // Verify the transaction rolled back completely.
+    const job = await testPool.query(
+        `SELECT status, attempts, worker_id
+         FROM jobs
+         WHERE id = $1`,
+        [jobId]
+    );
+
+    expect(job.rows[0].status).toBe('running');
+    expect(job.rows[0].attempts).toBe(1);
+    expect(job.rows[0].worker_id).toBe('worker-1');
+
+    const attempts = await testPool.query(
+        `SELECT status
+         FROM job_attempts
+         WHERE job_id = $1`,
+        [jobId]
+    );
+
+    expect(attempts.rows).toHaveLength(1);
+    expect(attempts.rows[0].status).toBe('running');
+
+    const outbox = await testPool.query(
+        'SELECT * FROM outbox WHERE job_id = $1',
+        [jobId]
+    );
+
+    expect(outbox.rows).toHaveLength(0);
+});
+
 });
