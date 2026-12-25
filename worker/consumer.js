@@ -14,12 +14,29 @@ const {
 
 const { executeJob } = require('./handlers');
 
+
+
 const PENDING_IDLE_MS = 65000;
 const RECOVERY_BATCH_SIZE = 10;
 
 let pendingCursor = '0-0';
 
 const WORKER_ID = `worker-${process.pid}`;
+
+
+const pool = require('../database/db');
+
+let shuttingDown = false;
+
+function handleShutdown(signal) {
+    if (shuttingDown) return;
+
+    console.log(`\n${signal} received. Starting graceful shutdown...`);
+    shuttingDown = true;
+}
+
+process.on('SIGINT', () => handleShutdown('SIGINT'));
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
 function parseFields(fields) {
     const data = {};
@@ -157,45 +174,128 @@ async function processMessage(messageId, fields) {
     }
 }
 
+//before the shutdown introduction
+//  async function startConsumer() {
+//     console.log(`Worker ${WORKER_ID} started`);
+
+//     while (!shuttingDown) {
+//         try {
+//             await recoverPendingMessages();
+//             const messages = await redis.xreadgroup(
+//                 'GROUP',
+//                 CONSUMER_GROUP,
+//                 WORKER_ID,
+//                 'COUNT',
+//                 1,
+//                 'BLOCK',
+//                 5000,
+//                 'STREAMS',
+//                 STREAM_NAME,
+//                 '>'
+//             );
+
+//             if (shuttingDown) {
+//                 console.log('Shutdown requested. Leaving newly received messages pending.');
+//                 break;
+//             }
+
+//             if (!messages) continue;
+
+//             for (const [, entries] of messages) {
+//                 for (const [messageId, fields] of entries) {
+//                     try {
+//                         await processMessage(messageId, fields);
+//                     } catch (error) {
+//                         console.error(
+//                             'Message processing error:',
+//                             messageId,
+//                             error.message
+//                         );
+//                     }
+//                 }
+//             }
+//         } catch (error) {
+//             console.error('Consumer error:', error);
+//             await new Promise(resolve => setTimeout(resolve, 2000));
+//         }
+//     }
+// }
 
 async function startConsumer() {
     console.log(`Worker ${WORKER_ID} started`);
 
-    while (true) {
-        try {
-            await recoverPendingMessages();
-            const messages = await redis.xreadgroup(
-                'GROUP',
-                CONSUMER_GROUP,
-                WORKER_ID,
-                'COUNT',
-                1,
-                'BLOCK',
-                5000,
-                'STREAMS',
-                STREAM_NAME,
-                '>'
-            );
+    try {
+        while (!shuttingDown) {
+            try {
+                await recoverPendingMessages();
 
-            if (!messages) continue;
+                // Don't fetch new messages if shutdown was requested.
+                if (shuttingDown) break;
 
-            for (const [, entries] of messages) {
-                for (const [messageId, fields] of entries) {
-                    try {
-                        await processMessage(messageId, fields);
-                    } catch (error) {
-                        console.error(
-                            'Message processing error:',
-                            messageId,
-                            error.message
-                        );
-                    }
+                const messages = await redis.xreadgroup(
+                    'GROUP',
+                    CONSUMER_GROUP,
+                    WORKER_ID,
+                    'COUNT',
+                    1,
+                    'BLOCK',
+                    5000,
+                    'STREAMS',
+                    STREAM_NAME,
+                    '>'
+                );
+
+                if (shuttingDown) {
+                    console.log(
+                        'Shutdown requested. Leaving newly received messages pending.'
+                    );
+                    break;
                 }
+
+                if (!messages) continue;
+
+                for (const [, entries] of messages) {
+                    for (const [messageId, fields] of entries) {
+                        if (shuttingDown) break;
+
+                        try {
+                            await processMessage(messageId, fields);
+                        } catch (error) {
+                            console.error(
+                                'Message processing error:',
+                                messageId,
+                                error.message
+                            );
+                        }
+                    }
+
+                    if (shuttingDown) break;
+                }
+            } catch (error) {
+                if (shuttingDown) break;
+
+                console.error('Consumer error:', error);
+                await new Promise(resolve => setTimeout(resolve, 2000));
             }
-        } catch (error) {
-            console.error('Consumer error:', error);
-            await new Promise(resolve => setTimeout(resolve, 2000));
         }
+    } catch (error) {
+        console.error('Fatal consumer error:', error);
+    } finally {
+        console.log('Closing worker connections...');
+
+        try {
+            await redis.quit();
+        } catch (error) {
+            console.error('Redis shutdown error:', error.message);
+        }
+
+        try {
+            await pool.end();
+        } catch (error) {
+            console.error('PostgreSQL shutdown error:', error.message);
+        }
+
+        console.log('Worker shutdown complete.');
     }
 }
 
@@ -221,6 +321,7 @@ async function recoverPendingMessages() {
     }
 
     for (const [messageId, fields] of entries) {
+        if(shuttingDown) break;
         console.log('Recovering pending message:', messageId);
 
         try {
