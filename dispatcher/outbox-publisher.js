@@ -31,6 +31,7 @@ async function claimBatch() {
                       claimed_until IS NULL
                       OR claimed_until < NOW()
                   )
+                      AND available_at <= NOW()
                 ORDER BY id
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED

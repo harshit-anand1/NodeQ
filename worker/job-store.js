@@ -171,17 +171,21 @@ async function failJob(jobId, workerId, error) {
         const { attempts, max_attempts } = result.rows[0];
         const errorMessage = String(error.message || error);
 
-        await client.query(
-            `UPDATE job_attempts
-             SET status = 'failed',
-                 finished_at = NOW(),
-                 error = $1
-             WHERE job_id = $2
-               AND attempt_number = $3
-               AND worker_id = $4
-               AND status = 'running'`,
-            [errorMessage, jobId, attempts, workerId]
+        const attemptResult = await client.query(
+    `UPDATE job_attempts
+     SET status = 'failed',
+         finished_at = NOW(),
+         error = $1
+     WHERE job_id = $2
+       AND attempt_number = $3
+       AND worker_id = $4
+       AND status = 'running'`,
+    [errorMessage, jobId, attempts, workerId]
         );
+
+        if (attemptResult.rowCount !== 1) {
+            throw new Error('Current job attempt not found or already finalized');
+        }
 
         if (attempts >= max_attempts) {
             await client.query(
@@ -215,18 +219,27 @@ async function failJob(jobId, workerId, error) {
         );
 
         // Persist the retry dispatch event atomically.
-        await client.query(
-            `INSERT INTO outbox (job_id, event_type, payload)
-             SELECT id, 'job.retry', jsonb_build_object(
-                 'jobId', id,
-                 'type', type,
-                 'payload', payload,
-                 'priority', priority
-             )
-             FROM jobs
-             WHERE id = $1`,
-            [jobId]
-        );
+       await client.query(
+    `INSERT INTO outbox (
+        job_id,
+        event_type,
+        payload,
+        available_at
+    )
+    SELECT
+        id,
+        'job.retry',
+        jsonb_build_object(
+            'jobId', id,
+            'type', type,
+            'payload', payload,
+            'priority', priority
+        ),
+        available_at
+    FROM jobs
+    WHERE id = $1`,
+    [jobId]
+);
 
         await client.query('COMMIT');
 

@@ -4,7 +4,7 @@ const { completeJob } = require('./job-store');
 async function main() {
     const jobId = 'da7e16bf-94ec-42ab-a729-d9692154d5b2';
 
-    const result = await completeJob(jobId, 'worker-1');
+    const result = await completeJob(jobId, 'worker-2');
 
     console.log('Completion result:', result);
 
