@@ -1,16 +1,16 @@
 //original
-// async function processEmail(job) {
-//     console.log('Processing email job:', job.id);
-//     console.log('Recipient:', job.payload.to);
-//     if (job.payload.to === 'fail-test@example.com') {
-//     throw new Error('Intentional failure for retry testing');
-// }
+async function processEmail(job) {
+    console.log('Processing email job:', job.id);
+    console.log('Recipient:', job.payload.to);
+    if (job.payload.to === 'fail-test@example.com') {
+    throw new Error('Intentional failure for retry testing');
+}
 
-//     // Simulate email processing for now.
-//     await new Promise(resolve => setTimeout(resolve, 2000));
+    // Simulate email processing for now.
+    await new Promise(resolve => setTimeout(resolve, 2000)); 
 
-//     console.log('Email job processed:', job.id);
-// }
+    console.log('Email job processed:', job.id);
+}
 
 //for testing lease
 // async function processEmail(job) {
@@ -22,14 +22,14 @@
 // }
 
 //for testing PEL and 90sec read
-async function processEmail(job) {
-    console.log('Processing email job:', job.id);
-    console.log('Recipient:', job.payload.to);
+// async function processEmail(job) {
+//     console.log('Processing email job:', job.id);
+//     console.log('Recipient:', job.payload.to);
 
-    await new Promise(resolve => setTimeout(resolve, 90000));
+//     await new Promise(resolve => setTimeout(resolve, 90000));
 
-    console.log('Email job processed:', job.id);
-}
+//     console.log('Email job processed:', job.id);
+// }
 
 
 const handlers = {
