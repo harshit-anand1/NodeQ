@@ -40,6 +40,26 @@ async function claimJob(jobId, workerId) {
             return { acquired: false, reason: 'already_running' };
         }
 
+        // Previous worker's lease expired. Finalize its attempt.
+if (job.status === 'running') {
+    const abandonedAttempt = await client.query(
+        `UPDATE job_attempts
+         SET status = 'abandoned',
+             finished_at = NOW(),
+             error = 'Worker lease expired before completion'
+         WHERE job_id = $1
+           AND attempt_number = $2
+           AND status = 'running'`,
+        [jobId, job.attempts]
+    );
+
+    if (abandonedAttempt.rowCount !== 1) {
+        throw new Error(
+            'Could not finalize expired worker attempt'
+        );
+    }
+}
+
         // Respect retry scheduling.
         if (new Date(job.available_at) > new Date()) {
             await client.query('COMMIT');
@@ -257,10 +277,28 @@ async function failJob(jobId, workerId, error) {
     }
 }
 
+
+async function renewLease(jobId, workerId) {
+    const result = await pool.query(
+        `UPDATE jobs
+         SET locked_until = NOW() + ($3 * INTERVAL '1 second'),
+             updated_at = NOW()
+         WHERE id = $1
+           AND worker_id = $2
+           AND status = 'running'
+           AND locked_until > NOW()
+         RETURNING id`,
+        [jobId, workerId, LEASE_SECONDS]
+    );
+
+    return result.rowCount === 1;
+}
+
 module.exports = {
     claimJob,
     completeJob,
-    failJob
+    failJob,
+    renewLease
 };
 
 
