@@ -13,8 +13,7 @@ const {
 } = require('./job-store');
 
 const { executeJob } = require('./handlers');
-
-
+const logger = require('../utils/logger');
 
 const PENDING_IDLE_MS = 65000;
 const RECOVERY_BATCH_SIZE = 10;
@@ -22,7 +21,6 @@ const RECOVERY_BATCH_SIZE = 10;
 let pendingCursor = '0-0';
 
 const WORKER_ID = `worker-${process.pid}`;
-
 
 const pool = require('../database/db');
 
@@ -34,17 +32,23 @@ let shutdownTimer = null;
 function handleShutdown(signal) {
     if (shuttingDown) return;
 
-    console.log(`\n${signal} received. Starting graceful shutdown...`);
+    logger.info(
+        { signal, workerId: WORKER_ID },
+        'Graceful shutdown initiated'
+    );
+
     shuttingDown = true;
 
     shutdownTimer = setTimeout(() => {
-        console.error(
-            'Graceful shutdown timeout exceeded. Forcing worker termination.'
+        logger.fatal(
+            { workerId: WORKER_ID },
+            'Graceful shutdown timeout exceeded. Forcing worker termination'
         );
 
         process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS);
 }
+
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
@@ -66,7 +70,6 @@ async function acknowledge(messageId) {
     );
 }
 
-
 const HEARTBEAT_INTERVAL = 20000;
 
 function startHeartbeat(jobId, workerId) {
@@ -83,14 +86,27 @@ function startHeartbeat(jobId, workerId) {
 
             if (!renewed) {
                 lostLease = true;
-                console.error('Worker lease lost:', jobId);
+
+                logger.error(
+                    { jobId, workerId },
+                    'Worker lease lost'
+                );
+
                 clearInterval(timer);
             } else {
-                console.log('Worker lease renewed:', jobId);
+                logger.debug(
+                    { jobId, workerId },
+                    'Worker lease renewed'
+                );
             }
         } catch (error) {
             lostLease = true;
-            console.error('Heartbeat failed:', error.message);
+
+            logger.error(
+                { err: error, jobId, workerId },
+                'Heartbeat failed'
+            );
+
             clearInterval(timer);
         } finally {
             heartbeatInProgress = false;
@@ -111,8 +127,6 @@ function startHeartbeat(jobId, workerId) {
     };
 }
 
-
-
 async function processMessage(messageId, fields) {
     const event = parseFields(fields);
 
@@ -120,20 +134,48 @@ async function processMessage(messageId, fields) {
         throw new Error(`Invalid stream message: ${messageId}`);
     }
 
-    console.log('Received job:', event.jobId, event.eventType);
+    logger.info(
+        {
+            jobId: event.jobId,
+            eventType: event.eventType,
+            messageId,
+            workerId: WORKER_ID
+        },
+        'Job message received'
+    );
 
     const claim = await claimJob(event.jobId, WORKER_ID);
 
     if (!claim.acquired) {
-        console.log('Job not acquired:', claim.reason);
+        logger.info(
+            {
+                jobId: event.jobId,
+                messageId,
+                workerId: WORKER_ID,
+                reason: claim.reason
+            },
+            'Job not acquired'
+        );
 
-        if (claim.reason === 'not_ready' || claim.reason=== 'already_running') {
+        if (
+            claim.reason === 'not_ready' ||
+            claim.reason === 'already_running'
+        ) {
             return;
         }
 
         await acknowledge(messageId);
         return;
     }
+
+    logger.info(
+        {
+            jobId: claim.job.id,
+            workerId: WORKER_ID,
+            attempt: claim.job.attempts
+        },
+        'Job processing started'
+    );
 
     const heartbeat = startHeartbeat(claim.job.id, WORKER_ID);
 
@@ -148,10 +190,15 @@ async function processMessage(messageId, fields) {
     const leaseValid = await heartbeat.stop();
 
     if (!leaseValid) {
-        console.error(
-            'Job left pending because worker lost ownership:',
-            claim.job.id
+        logger.error(
+            {
+                jobId: claim.job.id,
+                workerId: WORKER_ID,
+                messageId
+            },
+            'Job left pending because worker lost ownership'
         );
+
         return;
     }
 
@@ -163,11 +210,27 @@ async function processMessage(messageId, fields) {
                 processingError
             );
 
-            console.log('Job failure recorded:', claim.job.id);
+            logger.warn(
+                {
+                    err: processingError,
+                    jobId: claim.job.id,
+                    workerId: WORKER_ID,
+                    attempt: claim.job.attempts
+                },
+                'Job failure recorded'
+            );
 
             await acknowledge(messageId);
         } catch (error) {
-            console.error('Could not record job failure:', error.message);
+            logger.error(
+                {
+                    err: error,
+                    jobId: claim.job.id,
+                    workerId: WORKER_ID,
+                    messageId
+                },
+                'Could not record job failure'
+            );
         }
 
         return;
@@ -176,63 +239,33 @@ async function processMessage(messageId, fields) {
     try {
         await completeJob(claim.job.id, WORKER_ID);
 
-        console.log('Job completed:', claim.job.id);
+        logger.info(
+            {
+                jobId: claim.job.id,
+                workerId: WORKER_ID
+            },
+            'Job completed'
+        );
 
         await acknowledge(messageId);
     } catch (error) {
-        console.error('Could not complete job:', error.message);
+        logger.error(
+            {
+                err: error,
+                jobId: claim.job.id,
+                workerId: WORKER_ID,
+                messageId
+            },
+            'Could not complete job'
+        );
     }
 }
 
-//before the shutdown introduction
-//  async function startConsumer() {
-//     console.log(`Worker ${WORKER_ID} started`);
-
-//     while (!shuttingDown) {
-//         try {
-//             await recoverPendingMessages();
-//             const messages = await redis.xreadgroup(
-//                 'GROUP',
-//                 CONSUMER_GROUP,
-//                 WORKER_ID,
-//                 'COUNT',
-//                 1,
-//                 'BLOCK',
-//                 5000,
-//                 'STREAMS',
-//                 STREAM_NAME,
-//                 '>'
-//             );
-
-//             if (shuttingDown) {
-//                 console.log('Shutdown requested. Leaving newly received messages pending.');
-//                 break;
-//             }
-
-//             if (!messages) continue;
-
-//             for (const [, entries] of messages) {
-//                 for (const [messageId, fields] of entries) {
-//                     try {
-//                         await processMessage(messageId, fields);
-//                     } catch (error) {
-//                         console.error(
-//                             'Message processing error:',
-//                             messageId,
-//                             error.message
-//                         );
-//                     }
-//                 }
-//             }
-//         } catch (error) {
-//             console.error('Consumer error:', error);
-//             await new Promise(resolve => setTimeout(resolve, 2000));
-//         }
-//     }
-// }
-
 async function startConsumer() {
-    console.log(`Worker ${WORKER_ID} started`);
+    logger.info(
+        { workerId: WORKER_ID },
+        'Worker started'
+    );
 
     try {
         while (!shuttingDown) {
@@ -256,9 +289,11 @@ async function startConsumer() {
                 );
 
                 if (shuttingDown) {
-                    console.log(
-                        'Shutdown requested. Leaving newly received messages pending.'
+                    logger.info(
+                        { workerId: WORKER_ID },
+                        'Shutdown requested. Leaving newly received messages pending'
                     );
+
                     break;
                 }
 
@@ -271,10 +306,13 @@ async function startConsumer() {
                         try {
                             await processMessage(messageId, fields);
                         } catch (error) {
-                            console.error(
-                                'Message processing error:',
-                                messageId,
-                                error.message
+                            logger.error(
+                                {
+                                    err: error,
+                                    messageId,
+                                    workerId: WORKER_ID
+                                },
+                                'Message processing error'
                             );
                         }
                     }
@@ -284,36 +322,53 @@ async function startConsumer() {
             } catch (error) {
                 if (shuttingDown) break;
 
-                console.error('Consumer error:', error);
+                logger.error(
+                    { err: error, workerId: WORKER_ID },
+                    'Consumer error'
+                );
+
                 await new Promise(resolve => setTimeout(resolve, 2000));
             }
         }
     } catch (error) {
-        console.error('Fatal consumer error:', error);
+        logger.fatal(
+            { err: error, workerId: WORKER_ID },
+            'Fatal consumer error'
+        );
     } finally {
-    console.log('Closing worker connections...');
+        logger.info(
+            { workerId: WORKER_ID },
+            'Closing worker connections'
+        );
 
-    try {
-        await redis.quit();
-    } catch (error) {
-        console.error('Redis shutdown error:', error.message);
+        try {
+            await redis.quit();
+        } catch (error) {
+            logger.error(
+                { err: error, workerId: WORKER_ID },
+                'Redis shutdown error'
+            );
+        }
+
+        try {
+            await pool.end();
+        } catch (error) {
+            logger.error(
+                { err: error, workerId: WORKER_ID },
+                'PostgreSQL shutdown error'
+            );
+        }
+
+        if (shutdownTimer) {
+            clearTimeout(shutdownTimer);
+        }
+
+        logger.info(
+            { workerId: WORKER_ID },
+            'Worker shutdown complete'
+        );
     }
-
-    try {
-        await pool.end();
-    } catch (error) {
-        console.error('PostgreSQL shutdown error:', error.message);
-    }
-
-    if (shutdownTimer) {
-        clearTimeout(shutdownTimer);
-    }
-
-    console.log('Worker shutdown complete.');
 }
-}
-
-
 
 async function recoverPendingMessages() {
     const result = await redis.xautoclaim(
@@ -331,20 +386,33 @@ async function recoverPendingMessages() {
     pendingCursor = nextCursor || '0-0';
 
     if (deletedIds && deletedIds.length > 0) {
-        console.warn('Deleted pending message IDs:', deletedIds);
+        logger.warn(
+            {
+                workerId: WORKER_ID,
+                deletedMessageIds: deletedIds
+            },
+            'Deleted pending message IDs detected'
+        );
     }
 
     for (const [messageId, fields] of entries) {
-        if(shuttingDown) break;
-        console.log('Recovering pending message:', messageId);
+        if (shuttingDown) break;
+
+        logger.info(
+            { messageId, workerId: WORKER_ID },
+            'Recovering pending message'
+        );
 
         try {
             await processMessage(messageId, fields);
         } catch (error) {
-            console.error(
-                'Pending message recovery failed:',
-                messageId,
-                error.message
+            logger.error(
+                {
+                    err: error,
+                    messageId,
+                    workerId: WORKER_ID
+                },
+                'Pending message recovery failed'
             );
         }
     }

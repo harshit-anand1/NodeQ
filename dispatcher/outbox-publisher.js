@@ -2,6 +2,7 @@
 const pool = require('../database/db');
 const Redis = require('ioredis');
 const { randomUUID } = require('crypto');
+const logger = require('../utils/logger');
 
 const redis = new Redis(
     process.env.REDIS_URL || 'redis://localhost:6379'
@@ -31,7 +32,7 @@ async function claimBatch() {
                       claimed_until IS NULL
                       OR claimed_until < NOW()
                   )
-                      AND available_at <= NOW()
+                  AND available_at <= NOW()
                 ORDER BY id
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
@@ -47,6 +48,14 @@ async function claimBatch() {
         );
 
         await client.query('COMMIT');
+
+        logger.debug(
+            {
+                publisherId: PUBLISHER_ID,
+                batchSize: result.rows.length
+            },
+            'Outbox batch claimed'
+        );
 
         return result.rows;
 
@@ -108,14 +117,30 @@ async function publishBatch() {
     for (const event of events) {
         try {
             await publishEvent(event);
+
             await acknowledgeEvent(event.id);
 
-            console.log(`Published event ${event.id}`);
+            logger.info(
+                {
+                    publisherId: PUBLISHER_ID,
+                    eventId: event.id,
+                    jobId: event.job_id,
+                    eventType: event.event_type,
+                    stream: STREAM_NAME
+                },
+                'Outbox event published successfully'
+            );
 
         } catch (err) {
-            console.error(
-                `Failed event ${event.id}:`,
-                err.message
+            logger.error(
+                {
+                    err,
+                    publisherId: PUBLISHER_ID,
+                    eventId: event.id,
+                    jobId: event.job_id,
+                    eventType: event.event_type
+                },
+                'Failed to publish outbox event'
             );
 
             await recordFailure(event.id, err);
@@ -126,7 +151,15 @@ async function publishBatch() {
 }
 
 async function startPublisher() {
-    console.log(`Publisher started: ${PUBLISHER_ID}`);
+    logger.info(
+        {
+            publisherId: PUBLISHER_ID,
+            stream: STREAM_NAME,
+            batchSize: BATCH_SIZE,
+            leaseSeconds: LEASE_SECONDS
+        },
+        'Outbox publisher started'
+    );
 
     while (true) {
         try {
@@ -137,7 +170,14 @@ async function startPublisher() {
             }
 
         } catch (err) {
-            console.error('Publisher error:', err.message);
+            logger.error(
+                {
+                    err,
+                    publisherId: PUBLISHER_ID
+                },
+                'Publisher error'
+            );
+
             await sleep(2000);
         }
     }
