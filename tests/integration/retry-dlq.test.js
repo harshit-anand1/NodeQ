@@ -1,6 +1,7 @@
 
 const testPool = require('../helpers/test-db');
 const { v4: uuidv4 } = require('uuid');
+
 const {
     claimJob,
     failJob
@@ -32,6 +33,9 @@ describe('Job retry and dead-letter handling', () => {
     test('should retry failed jobs with backoff and eventually move them to DLQ', async () => {
         // First attempt
         const firstClaim = await claimJob(jobId, 'worker-1', testPool);
+
+       // console.log('FIRST CLAIM RESULT:', firstClaim);
+
         expect(firstClaim.acquired).toBe(true);
 
         await failJob(jobId, 'worker-1', 'First attempt failed', testPool);
@@ -47,16 +51,14 @@ describe('Job retry and dead-letter handling', () => {
 
         const firstRetryTime = new Date(job.rows[0].available_at).getTime();
 
-        // Verify first retry event was written to the outbox.
         let outbox = await testPool.query(
-            `SELECT * FROM outbox WHERE job_id = $1`,
+            'SELECT * FROM outbox WHERE job_id = $1',
             [jobId]
         );
 
         expect(outbox.rows).toHaveLength(1);
 
-        // Make the job available so we can test the next attempt
-        // without waiting for the real backoff interval.
+        // Make the job available immediately.
         await testPool.query(
             'UPDATE jobs SET available_at = NOW() WHERE id = $1',
             [jobId]
@@ -64,6 +66,9 @@ describe('Job retry and dead-letter handling', () => {
 
         // Second attempt
         const secondClaim = await claimJob(jobId, 'worker-2', testPool);
+
+        //console.log('SECOND CLAIM RESULT:', secondClaim);
+
         expect(secondClaim.acquired).toBe(true);
 
         await failJob(jobId, 'worker-2', 'Second attempt failed', testPool);
@@ -79,24 +84,26 @@ describe('Job retry and dead-letter handling', () => {
 
         const secondRetryTime = new Date(job.rows[0].available_at).getTime();
 
-        // Verify exponential backoff: second delay should be longer.
         expect(secondRetryTime - firstRetryTime).toBeGreaterThan(1000);
 
         outbox = await testPool.query(
-            `SELECT * FROM outbox WHERE job_id = $1 ORDER BY id`,
+            'SELECT * FROM outbox WHERE job_id = $1 ORDER BY id',
             [jobId]
         );
 
         expect(outbox.rows).toHaveLength(2);
 
+        // Make the job available immediately.
         await testPool.query(
             'UPDATE jobs SET available_at = NOW() WHERE id = $1',
             [jobId]
         );
 
-        // Third attempt: max_attempts is 3, so this failure
-        // should move the job to the dead-letter state.
+        // Third attempt
         const thirdClaim = await claimJob(jobId, 'worker-3', testPool);
+
+        //console.log('THIRD CLAIM RESULT:', thirdClaim);
+
         expect(thirdClaim.acquired).toBe(true);
 
         await failJob(jobId, 'worker-3', 'Third attempt failed', testPool);
@@ -112,7 +119,6 @@ describe('Job retry and dead-letter handling', () => {
         expect(job.rows[0].worker_id).toBeNull();
         expect(job.rows[0].locked_until).toBeNull();
 
-        // Verify all three attempts are preserved.
         const attempts = await testPool.query(
             `SELECT attempt_number, worker_id, status
              FROM job_attempts
@@ -122,89 +128,92 @@ describe('Job retry and dead-letter handling', () => {
         );
 
         expect(attempts.rows).toHaveLength(3);
+
         expect(attempts.rows.map(row => row.status)).toEqual([
             'failed',
             'failed',
             'failed'
         ]);
 
-        // Only the first two failures should have generated retry events.
         outbox = await testPool.query(
-            `SELECT * FROM outbox WHERE job_id = $1`,
+            'SELECT * FROM outbox WHERE job_id = $1',
             [jobId]
         );
 
         expect(outbox.rows).toHaveLength(2);
-    }
-    );
+    });
 
-test('should roll back retry state when outbox insertion fails', async () => {
-    // First, claim the job so it is in the running state.
-    const claimResult = await claimJob(jobId, 'worker-1', testPool);
+    test('should roll back retry state when outbox insertion fails', async () => {
+        // Claim the job.
+        const claimResult = await claimJob(jobId, 'worker-1', testPool);
 
-    expect(claimResult.acquired).toBe(true);
+      //  console.log('ATOMICITY CLAIM RESULT:', claimResult);
 
-    // Create a trigger that deliberately fails outbox insertion.
-    await testPool.query(`
-        CREATE OR REPLACE FUNCTION test_fail_retry_outbox()
-        RETURNS TRIGGER AS $$
-        BEGIN
-            RAISE EXCEPTION 'Simulated retry outbox failure';
-        END;
-        $$ LANGUAGE plpgsql;
-    `);
+        expect(claimResult.acquired).toBe(true);
 
-    await testPool.query(`
-        CREATE TRIGGER test_retry_outbox_failure
-        BEFORE INSERT ON outbox
-        FOR EACH ROW
-        EXECUTE FUNCTION test_fail_retry_outbox();
-    `);
+        // Create a trigger that deliberately fails outbox insertion.
+        await testPool.query(`
+            CREATE OR REPLACE FUNCTION test_fail_retry_outbox()
+            RETURNS TRIGGER AS $$
+            BEGIN
+                RAISE EXCEPTION 'Simulated retry outbox failure';
+            END;
+            $$ LANGUAGE plpgsql;
+        `);
 
-    try {
-        // Failing the job should fail because the outbox insert fails.
-        await expect(
-            failJob(jobId, 'worker-1', 'Simulated job failure', testPool)
-        ).rejects.toThrow('Simulated retry outbox failure');
-    } finally {
-        // Always remove the test trigger.
-        await testPool.query(
-            'DROP TRIGGER IF EXISTS test_retry_outbox_failure ON outbox'
+        await testPool.query(`
+            CREATE TRIGGER test_retry_outbox_failure
+            BEFORE INSERT ON outbox
+            FOR EACH ROW
+            EXECUTE FUNCTION test_fail_retry_outbox();
+        `);
+
+        try {
+            await expect(
+                failJob(
+                    jobId,
+                    'worker-1',
+                    'Simulated job failure',
+                    testPool
+                )
+            ).rejects.toThrow('Simulated retry outbox failure');
+        } finally {
+            await testPool.query(
+                'DROP TRIGGER IF EXISTS test_retry_outbox_failure ON outbox'
+            );
+
+            await testPool.query(
+                'DROP FUNCTION IF EXISTS test_fail_retry_outbox()'
+            );
+        }
+
+        // Verify the transaction rolled back.
+        const job = await testPool.query(
+            `SELECT status, attempts, worker_id
+             FROM jobs
+             WHERE id = $1`,
+            [jobId]
         );
 
-        await testPool.query(
-            'DROP FUNCTION IF EXISTS test_fail_retry_outbox()'
+        expect(job.rows[0].status).toBe('running');
+        expect(job.rows[0].attempts).toBe(1);
+        expect(job.rows[0].worker_id).toBe('worker-1');
+
+        const attempts = await testPool.query(
+            `SELECT status
+             FROM job_attempts
+             WHERE job_id = $1`,
+            [jobId]
         );
-    }
 
-    // Verify the transaction rolled back completely.
-    const job = await testPool.query(
-        `SELECT status, attempts, worker_id
-         FROM jobs
-         WHERE id = $1`,
-        [jobId]
-    );
+        expect(attempts.rows).toHaveLength(1);
+        expect(attempts.rows[0].status).toBe('running');
 
-    expect(job.rows[0].status).toBe('running');
-    expect(job.rows[0].attempts).toBe(1);
-    expect(job.rows[0].worker_id).toBe('worker-1');
+        const outbox = await testPool.query(
+            'SELECT * FROM outbox WHERE job_id = $1',
+            [jobId]
+        );
 
-    const attempts = await testPool.query(
-        `SELECT status
-         FROM job_attempts
-         WHERE job_id = $1`,
-        [jobId]
-    );
-
-    expect(attempts.rows).toHaveLength(1);
-    expect(attempts.rows[0].status).toBe('running');
-
-    const outbox = await testPool.query(
-        'SELECT * FROM outbox WHERE job_id = $1',
-        [jobId]
-    );
-
-    expect(outbox.rows).toHaveLength(0);
-});
-
+        expect(outbox.rows).toHaveLength(0);
+    });
 });

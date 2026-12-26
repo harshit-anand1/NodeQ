@@ -11,12 +11,14 @@ async function claimJob(jobId, workerId, dbPool = pool) {
         await client.query('BEGIN');
 
         const result = await client.query(
-            `SELECT *
-             FROM jobs
-             WHERE id = $1
-             FOR UPDATE`,
-            [jobId]
-        );
+    `SELECT *,
+            (locked_until > NOW()) AS lease_active,
+            (available_at > NOW()) AS not_ready
+     FROM jobs
+     WHERE id = $1
+     FOR UPDATE`,
+    [jobId]
+);
 
         if (result.rows.length === 0) {
             await client.query('COMMIT');
@@ -32,11 +34,7 @@ async function claimJob(jobId, workerId, dbPool = pool) {
         }
 
         // Another worker currently owns this job.
-        if (
-            job.status === 'running' &&
-            job.locked_until &&
-            new Date(job.locked_until) > new Date()
-        ) {
+       if (job.status === 'running' && job.lease_active)   {
             await client.query('COMMIT');
             return { acquired: false, reason: 'already_running' };
         }
@@ -62,7 +60,7 @@ async function claimJob(jobId, workerId, dbPool = pool) {
         }
 
         // Respect retry scheduling.
-        if (new Date(job.available_at) > new Date()) {
+  if (job.not_ready)  {
             await client.query('COMMIT');
             return { acquired: false, reason: 'not_ready' };
         }
