@@ -1,4 +1,4 @@
-```yaml
+
 name: NodeQ CI
 
 on:
@@ -74,4 +74,3 @@ jobs:
           NODE_ENV: test
           LOG_LEVEL: warn
         run: npm test
-```
