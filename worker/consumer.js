@@ -52,6 +52,12 @@ function handleShutdown(signal) {
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
+process.on('message', message => {
+    if (message?.type === 'shutdown') {
+        handleShutdown('IPC');
+    }
+});
+
 function parseFields(fields) {
     const data = {};
 
@@ -367,6 +373,9 @@ async function startConsumer() {
             { workerId: WORKER_ID },
             'Worker shutdown complete'
         );
+        if (process.connected) {
+    process.disconnect();
+}
     }
 }
 

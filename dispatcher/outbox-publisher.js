@@ -1,4 +1,5 @@
 
+
 const pool = require('../database/db');
 const Redis = require('ioredis');
 const { randomUUID } = require('crypto');
@@ -13,8 +14,31 @@ const BATCH_SIZE = 10;
 const LEASE_SECONDS = 60;
 const STREAM_NAME = 'nodeq:jobs';
 
+let shuttingDown = false;
+
 const sleep = (ms) =>
     new Promise(resolve => setTimeout(resolve, ms));
+
+// Graceful shutdown handling
+function handleShutdown(signal) {
+    if (shuttingDown) return;
+
+    shuttingDown = true;
+
+    logger.info(
+        { signal, publisherId: PUBLISHER_ID },
+        'Publisher shutdown requested'
+    );
+}
+
+process.on('SIGINT', () => handleShutdown('SIGINT'));
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+
+process.on('message', message => {
+    if (message?.type === 'shutdown') {
+        handleShutdown('IPC');
+    }
+});
 
 // Phase 1: Claim events in a short database transaction
 async function claimBatch() {
@@ -161,26 +185,54 @@ async function startPublisher() {
         'Outbox publisher started'
     );
 
-    while (true) {
-        try {
-            const count = await publishBatch();
+    try {
+        while (!shuttingDown) {
+            try {
+                const count = await publishBatch();
 
-            if (count === 0) {
-                await sleep(1000);
+                if (count === 0 && !shuttingDown) {
+                    await sleep(1000);
+                }
+
+            } catch (err) {
+                logger.error(
+                    {
+                        err,
+                        publisherId: PUBLISHER_ID
+                    },
+                    'Publisher error'
+                );
+
+                if (!shuttingDown) {
+                    await sleep(2000);
+                }
             }
-
-        } catch (err) {
-            logger.error(
-                {
-                    err,
-                    publisherId: PUBLISHER_ID
-                },
-                'Publisher error'
-            );
-
-            await sleep(2000);
         }
+
+    } finally {
+        logger.info(
+            { publisherId: PUBLISHER_ID },
+            'Closing publisher connections'
+        );
+
+        await redis.quit();
+        await pool.end();
+
+        logger.info(
+            { publisherId: PUBLISHER_ID },
+            'Publisher shutdown complete'
+        );
+    if (process.connected) {
+    process.disconnect();
+}
     }
 }
 
-startPublisher();
+startPublisher().catch(err => {
+    logger.fatal(
+        { err, publisherId: PUBLISHER_ID },
+        'Publisher terminated unexpectedly'
+    );
+
+    process.exitCode = 1;
+});

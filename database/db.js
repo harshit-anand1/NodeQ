@@ -6,7 +6,8 @@ if(!process.env.DATABASE_URL){
 }
 
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL
+    connectionString: process.env.DATABASE_URL,
+    max: Number(process.env.DB_POOL_MAX) || 10
 });
 
 pool.on('error', (err)=>{

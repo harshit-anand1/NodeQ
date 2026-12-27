@@ -22,8 +22,17 @@ async function processEmail(job) {
     );
 }
 
+async function processBenchmark(job) {
+    // Simulate lightweight background processing.
+    return {
+        processed: true,
+        jobId: job.id
+    };
+}
+
 const handlers = {
-    email: processEmail
+    email: processEmail,
+    benchmark: processBenchmark
 };
 
 async function executeJob(job) {
