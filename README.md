@@ -2,57 +2,57 @@
 
 **A Distributed Background Job Processing System built with Node.js, PostgreSQL, and Redis Streams.**
 
-NodeQ is a distributed job processing system designed to reliably enqueue, distribute, execute, retry, and monitor background jobs across multiple workers.
+NodeQ is a distributed job processing system designed to enqueue, distribute, execute, retry, and monitor background jobs across multiple workers.
 
-The system uses PostgreSQL as its durable source of truth and Redis Streams for asynchronous job delivery. It implements transactional outbox publishing, worker coordination, lease-based recovery, retry handling, and dead-letter queues.
+It uses PostgreSQL as the durable source of truth and Redis Streams for asynchronous event delivery. The system implements transactional outbox publishing, idempotent job submission, lease-based worker coordination, automatic retries, and dead-letter handling.
 
 ## Architecture
 
 ```text
-                  Client
-                    |
-                    v
-              Client REST API
-                    |
-                    v
-              PostgreSQL
-             /           \
-        Jobs Table     Outbox Table
-                           |
-                           v
-                   Outbox Publisher
-                           |
-                           v
-                     Redis Streams
-                           |
-                 Consumer Group
-                    /       \
-                   v         v
-               Worker 1   Worker 2
-                   \         /
-                    v       v
-                  PostgreSQL
+                 Client
+                   |
+                   v
+              REST API
+                   |
+                   v
+               PostgreSQL
+              /          \
+          Jobs Table    Outbox Table
+                            |
+                            v
+                    Outbox Publisher
+                            |
+                            v
+                       Redis Streams
+                            |
+                     Consumer Group
+                       /       \
+                      v         v
+                  Worker 1   Worker 2
+                      \         /
+                       v       v
+                    PostgreSQL
 ```
 
 ## Key Features
 
 ### Job Management
-- REST API for job submission and lifecycle management.
+- REST API for background job submission.
 - Job prioritization.
-- Idempotent job submission.
-- Persistent job state management using PostgreSQL.
+- Idempotent job submission using idempotency keys.
+- Persistent job state management.
 
 ### Reliable Event Publishing
 - Transactional outbox pattern.
-- Job creation and event recording in a single PostgreSQL transaction.
-- Redis Streams-based asynchronous delivery.
-- At-least-once event delivery semantics.
+- Atomic job and event insertion using PostgreSQL transactions.
+- Redis Streams-based event delivery.
+- At-least-once delivery semantics.
 
 ### Distributed Worker Processing
 - Multiple concurrent workers.
 - Redis consumer groups.
-- PostgreSQL-based atomic job claiming.
-- Lease-based worker ownership.
+- Atomic job claiming using PostgreSQL.
+- Time-bound worker leases.
 - Heartbeat-based lease renewal.
 - Recovery of jobs abandoned by crashed workers.
 
@@ -60,17 +60,17 @@ The system uses PostgreSQL as its durable source of truth and Redis Streams for 
 - Automatic retry mechanism.
 - Exponential backoff.
 - Configurable maximum attempts.
-- Dead-letter queue for permanently failed jobs.
+- Dead-letter handling.
 - Job attempt history.
 
 ### Observability
 - Structured JSON logging using Pino.
 - Request correlation IDs.
 - Health and readiness endpoints.
-- Metrics endpoint covering job states, outbox state, Redis consumer group information, and database connection pool statistics.
+- Metrics endpoint covering job states, outbox state, Redis consumer group metrics, and database connection pool statistics.
 
 ### Benchmarking
-- API load testing using Autocannon.
+- HTTP API load testing using Autocannon.
 - Worker throughput benchmarking.
 - Configurable worker counts and benchmark repetitions.
 - JSON and CSV benchmark reports.
@@ -87,25 +87,69 @@ The system uses PostgreSQL as its durable source of truth and Redis Streams for 
 | Testing | Jest, Supertest |
 | Benchmarking | Autocannon |
 | Infrastructure | Docker |
-| CI/CD | GitHub Actions |
+| CI | GitHub Actions |
+
+## API Usage
+
+### Submit a job
+
+**Endpoint:** `POST /submit`
+
+Example request:
+
+```http
+POST /submit
+Content-Type: application/json
+Idempotency-Key: email-job-001
+```
+
+```json
+{
+  "type": "email",
+  "payload": {
+    "to": "user@example.com",
+    "subject": "Welcome",
+    "body": "Welcome to NodeQ"
+  },
+  "priority": "high"
+}
+```
+
+Priority accepts an integer or `"high"`.
+
+Example successful response:
+
+```json
+{
+  "message": "Job accepted",
+  "jobId": "generated-job-uuid",
+  "duplicate": false
+}
+```
+
+HTTP status: `202 Accepted`
+
+Submitting the same idempotency key again returns the existing job rather than creating another one.
 
 ## Reliability and Design Decisions
 
-**Transactional Outbox**
+### Transactional Outbox
 
-PostgreSQL transactions ensure that job creation and event recording happen atomically. The publisher subsequently transfers events to Redis Streams.
+Job creation and event recording happen in the same PostgreSQL transaction. This prevents a job from being committed without its corresponding dispatch event.
 
-**At-Least-Once Delivery**
+### At-Least-Once Delivery
 
-Publishing to Redis and acknowledging an event in PostgreSQL cannot be performed as one atomic transaction. A publisher crash between these operations can result in duplicate delivery. The system accounts for this through idempotent job processing.
+Redis publishing and PostgreSQL acknowledgement cannot participate in a single atomic transaction. A publisher crash between these operations can cause duplicate delivery.
 
-**Lease-Based Worker Recovery**
+NodeQ accounts for this through idempotent job processing.
 
-Workers acquire time-bound ownership of jobs. Heartbeats extend leases while processing continues. Expired leases allow another worker to recover abandoned work.
+### Lease-Based Worker Recovery
 
-**Retry and Dead-Letter Handling**
+Workers acquire time-bound ownership of jobs. Heartbeats renew leases while processing continues. Expired leases allow another worker to reclaim abandoned jobs.
 
-Failed jobs are retried with backoff. Jobs exceeding their configured attempt limit transition to the dead-letter state.
+### Retry and Dead-Letter Handling
+
+Failed jobs are retried using backoff. Jobs that exceed their configured attempt limit transition to the dead-letter state.
 
 ## Project Structure
 
@@ -126,6 +170,7 @@ NodeQ/
 ## Running Locally
 
 ### Prerequisites
+
 - Node.js
 - PostgreSQL
 - Redis
@@ -154,13 +199,19 @@ psql "$DATABASE_URL" -f database/schema.sql
 
 Run each process in a separate terminal:
 
+**1. Client API**
+
 ```bash
 node client-api/index.js
 ```
 
+**2. Outbox publisher**
+
 ```bash
 node dispatcher/outbox-publisher.js
 ```
+
+**3. Worker**
 
 ```bash
 node worker/consumer.js
@@ -172,10 +223,16 @@ node worker/consumer.js
 npm test
 ```
 
-### Run benchmarks
+### Run worker benchmarks
 
 ```bash
 npm run benchmark:workers
+```
+
+### Run API benchmarks
+
+```bash
+node scripts/benchmark-api.js
 ```
 
 ## API Endpoints
@@ -202,9 +259,7 @@ NodeQ includes automated integration tests covering:
 
 GitHub Actions automatically runs the test pipeline on pushes to `main` and pull requests targeting `main`.
 
-## Engineering Focus
-
-NodeQ explores practical distributed systems concepts, including:
+## Engineering Concepts Demonstrated
 
 - Event-driven architecture.
 - Transactional outbox pattern.
@@ -212,5 +267,6 @@ NodeQ explores practical distributed systems concepts, including:
 - Idempotent processing.
 - Distributed worker coordination.
 - Database transactions and concurrency control.
-- Failure recovery and retry semantics.
+- Lease-based failure recovery.
+- Retry strategies and dead-letter handling.
 - Observability and performance benchmarking.
